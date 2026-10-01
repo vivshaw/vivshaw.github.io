@@ -1,0 +1,111 @@
+---
+title: "Introducing gemma-loupe"
+
+blurb: "An SAE for Gemma 4 E2B"
+date: 2026-05-10
+dateModified: 2026-10-01
+tags:
+  [
+    "AI",
+    "LLMs",
+    "spare autoencoders",
+    "research",
+    "machine learning",
+    "mechanistic interpretability",
+    "RunPod",
+    "Python",
+    "training",
+  ]
+---
+
+I've released [gemma-loupe](https://huggingface.co/rhizomatous/gemma-loupe), a sparse autoencoder[^first-autoencoder] (SAE) for Gemma 4 E2B.
+
+## What the heck's a sparse autoencoder?
+
+For the lay reader, here's the ELI5 on what a sparse autoencoder does and why you might want one:
+
+What happens when language model reads some text and forms a response? Well, a riot of parallel signals across billions of tiny constituent parts, all interwoven. We call these "activations". These ultimately have the effect of outputting relevant text. But what if we want to understand _why_ it outputs the particular response it chooses? That is a challenging task. These models are trained largely as black-boxes, so we don't know from first principles, we must investigate empirically. When we investigate, we could certainly look at the raw signals... but they're not at all human-readable; they'll mean nothing to us.
+
+A _sparse autoencoder_ is a tool to help us understand what happens inside a language model. You can think of it as a set of millions of little indicator lights, each of which light up only for a small, specific portion of model activity. If we put human-understandable labels one those indicator lights, we can use them to understand what's happening inside. Useful, right?
+
+The SAE is itself a neural network, but with two special bits:
+
+1. The _autoencoder_ part: unlike a regular language model, which takes text as input and predicts the next token as output, we provide _the live activations from the target model_ as input, and predict _what the input text was_ as our output. This makes the SAE learn patterns within the activations, and map them to human-understandable concepts from the input text.
+2. The _sparse_ part: we force only a small number of "indicator lights" to be active at any given time. This pushes the SAE to learn _specific_ patterns rather than broad generalities.
+
+After we've trained our SAE, we can hook it up to its language model and inspect what makes each indicator light up. One might respond to France, another to computer code, another to color words. Unfortunately, they don't come pre-labelled. So it's up to us to label the indicators.[^autointerp]
+
+### I'm technical, that was too basic!
+
+Then there are others who will explain better than I. Adam Karvonen's post [An Intuitive Explanation of Sparse Autoencoders for LLM Interpretability](https://adamkarvonen.github.io/machine_learning/2024/06/11/sae-intuitions.html) is a good quick intro. Or read Anthropic's paper [Towards Monosemanticity: Decomposing Language Models With Dictionary Learning](https://transformer-circuits.pub/2023/monosemantic-features), which popularized this technique[^sae-foundations]. It's surprisingly approachable, even without a strong ML background.
+
+## What gemma-loupe can do
+
+With this tool, one can:
+
+- Inspect which features fire on a given input
+- Browse features and their max-activating examples
+- Search for features relevant to a given concept
+
+The [Getting Started](https://huggingface.co/rhizomatous/gemma-loupe/blob/main/getting_started.ipynb) and [Finding Features for a Concept](https://huggingface.co/rhizomatous/gemma-loupe/blob/main/finding_a_feature.ipynb) notebooks show you how!
+
+I'll show off a handful of interesting features. Here's one, layer 17 #4853, that fires on discussions of astronauts and space travel!
+
+![gemma-loupe layer 17, feature 4853](./l17f4853.webp)
+
+And here's another, layer 17 #0, which fires on ascriptions of personality traits to entities.
+
+![gemma-loupe layer 17, feature 0](./l17f0.webp)
+
+## The nitty-gritty
+
+For those interested in technical specifics, a bit more on that!
+
+### Model specs
+
+The [model card](https://huggingface.co/rhizomatous/gemma-loupe) has what you want in fuller detail. But in short, this SAE has a 32x expansion factor and covers all 35 layers of Gemma 4 E2B. It uses TopK[^topk] for sparsity, taking only the 100 strongest activations for each example. It was built with [sparsify](https://github.com/EleutherAI/sparsify)[^thanks-eleutherai]. It was trained on 1 billion tokens from [RedPajama v2](https://huggingface.co/datasets/togethercomputer/RedPajama-Data-V2) (English tokens only, taken from the `head_middle` partiion).
+
+### Stumbling blocks along the way
+
+This was not a smooth ride from idea to working model. I had two main stumbling blocks.
+
+The first was _storing model activations_. Originally, I was storing activations over the corpus in a first pass, then training the SAE on those activations in a second pass. This had a number of benefits: it let let me do multiple SAE training runs from the same cached activations, and it kept the training runs fast and low-RAM via doing one thing at a time. But I quickly hit a wall when I expanded to 1B tokens and all 35 layers. Materializing the activations across a large corpus and all layer just plain takes up too much disk. So I swapped to streaming activations, and accepted slower, more wasteful training runs.
+
+The second was _severe feature die-off_. Midway through my first full run, the loss plateaued at a not particularly impressive level, and the quantity of dead features began to increase. The middle layers were particularly hard hit, with some of them reaching 60-80% dead features! I am not fully sure what caused this, but after chatting with some experts, I was able to resolve it with these two interventions:
+
+- I introduced AuxK[^auxk], hoping to let the SAE learn a _little_ bit even from dead features.
+- I lowered the learning rate, hoping to discourage overfitting.
+
+This worked, and my second full run went beautifully. Loss no longer plateaued at the same levels, and dead features were minimal.
+
+### Try this at home!
+
+A full training run for an SAE of this size on a small LLM like Gemma 4 E2B took several days of rented GPU time on a single GPU. That's already not terrible. But training for smaller models can fit on a Macbook GPU (or other consumer hardware). And choosing a smaller training corpus will allow much shorter runs. This means you can and should play with this SAE training stuff yourself if you're interested!
+
+If the training sounds expensive, time-consuming, and boring... that's fine, other folks have done the work! There's [a whole universe of SAEs for open models](https://huggingface.co/models?other=SAE) available on HuggingFace. You could download any of those that tickle your fancy and play with them locally or in Colab.
+
+## Bonus round: RunPod tips
+
+I used RunPod GPUs to do all this, and learned a few things the hard way during the runs. I'm writing them down here (halfway for future readers, and halfway for my future self):
+
+- Run your sessions inside `tmux`. If you don't, they will not survive an ssh disconnect, and you will lose work. But a running tmux session survives just fine. You can SSH back in and reattach to the existing session.
+- Write an install script. That could be an `install.sh`, a Makefile, a Nix config... What's important is that you make setup automatic and reproducible. This is doubly true if you are going to do repeated runs. You don't want the config to diverge unexpectedly across envs.
+- Network volumes:
+  - Don't put Python deps or other frequent, critical stuff on network storage. Else your run will be slow as molasses due to the low IOPS.
+  - You will easily exhaust your pod's disk space if you _don't_ use network storage for large training artifacts.
+  - Stuff that lives on a network volume will survive a pod crash.
+  - My split: venv on container disk, everything else (incl. HF cache) on the network volume
+- Triton needs Python dev headers to compile CUDA kernels, this may sometimes bite you depending on which image you run. An invocation something like `apt-get install -y python3.10-dev` is all it takes to resolve.
+- Don't run blind. Observability will save you a million headaches. And text logging isn't gonna cut it either. Use something like [Weights & Biases](https://wandb.ai/site/experiment-tracking/) to monitor the live run.
+
+[^first-autoencoder]: If I'm not mistaken, the _first_ SAE for the Gemma 4 model class.
+
+[^autointerp]: Not always true! It is possible to use another language model to explain the SAE's features and autogenerate labels. This is often called "autointerp". See also EleutherAI's [Open Source Automated Interpretability for Sparse Autoencoder Features](https://blog.eleuther.ai/autointerp/)
+
+[^sae-foundations]: Well, specifically in the mechinterp sense of "sparse autoencoder". But SAE models already existed for other ML tasks! See also [Ranzato et al (2007)](https://papers.nips.cc/paper_files/paper/2007/hash/c60d060b946d6dd6145dcbad5c4ccf6f-Abstract.html) who AFAIK first developed SAEs, or [Andrew Ng's CS249A notes](https://web.stanford.edu/class/archive/cs/cs294a/cs294a.1104/sparseAutoencoder.pdf) for a decent overview of them.
+
+[^topk]: I believe that [Gao et al (2024)](https://arxiv.org/abs/2406.04093) popularized this technique for mechinterp, and [Makhzani & Frey (2013)](https://arxiv.org/abs/1312.5663) first introduced TopK SAEs.
+
+[^thanks-eleutherai]: Thanks a million, [EleutherAI](https://eleuther.ai/), for helping democratize this stuff.
+
+[^auxk]: See again [Gao et al (2024)](https://arxiv.org/abs/2406.04093), section "Preventing dead latents".
