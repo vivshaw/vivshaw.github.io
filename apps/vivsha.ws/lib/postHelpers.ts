@@ -36,7 +36,10 @@ export async function importBlogPost(slug: string) {
   const parsedFrontmatter = BlogFrontmatter.parse(frontmatter);
   const postMeta = PostMeta.parse({
     ...parsedFrontmatter,
-    date: new Date(frontmatter.date),
+    date: new Date(parsedFrontmatter.date),
+    dateModified: parsedFrontmatter.dateModified
+      ? new Date(parsedFrontmatter.dateModified)
+      : undefined,
     slug,
   });
 
