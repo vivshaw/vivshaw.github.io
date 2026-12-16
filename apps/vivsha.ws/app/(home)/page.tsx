@@ -87,7 +87,7 @@ export default function Home() {
               <h1 className={styles.name}>{author.name}</h1>
               <h2 className={styles.location}>
                 <FontAwesomeIcon icon={faMountainCity} width={14} height={14} />
-                Burlington, Vermont
+                Vermont
               </h2>
             </figcaption>
           </figure>
